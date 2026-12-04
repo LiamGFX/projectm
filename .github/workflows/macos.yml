@@ -86,9 +86,17 @@ jobs:
           LIB=install/lib/libprojectM-4.a
           lipo -info "$LIB"
           # The redirect took: projectM calls sv_glBindFramebuffer and never
-          # the real glBindFramebuffer.
-          nm -u "$LIB" | grep -q '_sv_glBindFramebuffer'
-          ! nm -u "$LIB" | grep -q '_glBindFramebuffer$'
+          # the real glBindFramebuffer. Symbols go to a file first: grep -q
+          # straight off nm stops reading early and nm dies of a broken pipe.
+          # The ^ anchor matters, since _sv_glBindFramebuffer also ends in
+          # _glBindFramebuffer.
+          nm -u "$LIB" > undefined.txt
+          grep -q '^_sv_glBindFramebuffer$' undefined.txt
+          if grep -q '^_glBindFramebuffer$' undefined.txt; then
+            echo "Real glBindFramebuffer still called by:"
+            nm -u -A "$LIB" | grep ' _glBindFramebuffer$' || true
+            exit 1
+          fi
 
       - name: Package
         run: |
