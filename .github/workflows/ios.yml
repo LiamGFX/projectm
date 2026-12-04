@@ -1,9 +1,12 @@
-# SuperViewer2: builds libprojectM 4.x for iOS (arm64, OpenGL ES 3 through
-# ANGLE on Metal, static) and attaches it to a GitHub Release, so the SuperViewer2 iOS build can
-# download it with a SHA-256 check (like libmpv-darwin-build).
+# SuperViewer2: builds libprojectM 4.x for iOS or tvOS (arm64, OpenGL ES 3
+# through ANGLE on Metal, static) and attaches it to a GitHub Release, so the
+# SuperViewer2 build can download it with a SHA-256 check (like
+# libmpv-darwin-build).
 #
-# Run: Actions -> iOS -> Run workflow, pick the projectM tag and
-# tick "publish" to attach the result to a release named sv-ios-<tag>.
+# Run: Actions -> iOS -> Run workflow, pick the platform and projectM tag and
+# tick "publish" to attach the result to a release named sv-<platform>-<tag>.
+# tvOS (Dec 4) differs only in the ANGLE build it uses (LiamGFX/angle-ios,
+# platform tvos), CMAKE_SYSTEM_NAME and the minimum version.
 # Manual runs only: a tag push would check out upstream code that doesn't
 # contain this workflow file.
 name: iOS
@@ -11,11 +14,16 @@ name: iOS
 on:
   workflow_dispatch:
     inputs:
+      platform:
+        description: Platform to build for
+        type: choice
+        options: [ios, tvos]
+        default: ios
       projectm_ref:
         description: projectM tag or commit to build
         default: v4.1.4
       publish:
-        description: Publish a GitHub Release (sv-ios-<tag>)
+        description: Publish a GitHub Release (sv-<platform>-<tag>)
         type: boolean
         default: true
 
@@ -27,10 +35,15 @@ jobs:
     runs-on: macos-latest
     env:
       REF: ${{ inputs.projectm_ref }}
-      # ANGLE for iOS from LiamGFX/angle-ios (angle-ios.yml there). projectM
-      # compiles against its GLES3/KHR headers; the app embeds its frameworks.
-      ANGLE_URL: https://github.com/LiamGFX/angle-ios/releases/download/angle-ios-1f6526a566/angle-ios-arm64-1f6526a566.tar.gz
-      ANGLE_SHA256: 9c17f4fa02a70740c654c49364ede0b6d0f34319c90ebf8b8f6aa0ba18fc183c
+      PLATFORM: ${{ inputs.platform }}
+      # ANGLE from LiamGFX/angle-ios (angle-ios.yml there), one build per
+      # platform. tvOS is on a newer ANGLE commit (2ec7b6db14) than iOS
+      # (1f6526a566) for now; rebuild iOS at 2ec7b6db14 to match. projectM compiles against its
+      # GLES3/KHR headers; the app embeds its frameworks.
+      ANGLE_IOS_URL: https://github.com/LiamGFX/angle-ios/releases/download/angle-ios-1f6526a566/angle-ios-arm64-1f6526a566.tar.gz
+      ANGLE_IOS_SHA256: 9c17f4fa02a70740c654c49364ede0b6d0f34319c90ebf8b8f6aa0ba18fc183c
+      ANGLE_TVOS_URL: https://github.com/LiamGFX/angle-ios/releases/download/angle-tvos-2ec7b6db14/angle-tvos-arm64-2ec7b6db14.tar.gz
+      ANGLE_TVOS_SHA256: afab27c137d197e0f6a643e3dbc044bfd0b65fdf80dbdf8d8cf28855364dbdfd
     steps:
       - uses: actions/checkout@v4
         with:
@@ -41,6 +54,23 @@ jobs:
           submodules: recursive  # projectm-eval lives in a submodule
           fetch-depth: 0
 
+      # Per-platform settings, used by the steps below: the ANGLE build, CMake's
+      # system name, the minimum OS (tvOS 15.0 = SV2's tvOS app) and the
+      # xcframework slice name.
+      - name: Platform
+        run: |
+          if [ "$PLATFORM" = tvos ]; then
+            {
+              echo "ANGLE_URL=$ANGLE_TVOS_URL"; echo "ANGLE_SHA256=$ANGLE_TVOS_SHA256"
+              echo "SYSTEM_NAME=tvOS"; echo "MIN_OS=15.0"; echo "SLICE=tvos-arm64"
+            } >> "$GITHUB_ENV"
+          else
+            {
+              echo "ANGLE_URL=$ANGLE_IOS_URL"; echo "ANGLE_SHA256=$ANGLE_IOS_SHA256"
+              echo "SYSTEM_NAME=iOS"; echo "MIN_OS=13.0"; echo "SLICE=ios-arm64"
+            } >> "$GITHUB_ENV"
+          fi
+
       - name: ANGLE
         run: |
           curl -fL "$ANGLE_URL" -o angle.tar.gz
@@ -48,7 +78,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/angle" && tar -xzf angle.tar.gz -C "$RUNNER_TEMP/angle"
           echo "ANGLE=$RUNNER_TEMP/angle" >> "$GITHUB_ENV"
 
-      - name: Allow GLES on iOS
+      - name: Allow GLES on iOS and tvOS
         run: |
           # projectM 4.1 stops GLES builds on anything but Linux/Android with a
           # FATAL_ERROR; with ANGLE, iOS has a real GLES 3 + Khronos headers, so
@@ -92,16 +122,16 @@ jobs:
           # command to two targets, which Xcode's new build system rejects.
           cmake -S . -B build -G "Unix Makefiles" \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_SYSTEM_NAME="$SYSTEM_NAME" \
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
-            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="$MIN_OS" \
             -DCMAKE_INSTALL_PREFIX="$PWD/install" \
             -DBUILD_SHARED_LIBS=OFF \
             -DENABLE_GLES=ON \
             -DOPENGL_GLES3_INCLUDE_DIR="$ANGLE/include" \
-            -DOPENGL_gles3_LIBRARY="$ANGLE/libGLESv2.xcframework/ios-arm64/libGLESv2.framework/libGLESv2" \
+            -DOPENGL_gles3_LIBRARY="$ANGLE/libGLESv2.xcframework/$SLICE/libGLESv2.framework/libGLESv2" \
             -DOPENGL_INCLUDE_DIR="$ANGLE/include" \
-            -DOPENGL_gl_LIBRARY="$ANGLE/libGLESv2.xcframework/ios-arm64/libGLESv2.framework/libGLESv2" \
+            -DOPENGL_gl_LIBRARY="$ANGLE/libGLESv2.xcframework/$SLICE/libGLESv2.framework/libGLESv2" \
             -DCMAKE_PROJECT_INCLUDE="$RUNNER_TEMP/angle-gles3.cmake" \
             -DENABLE_PLAYLIST=ON \
             -DBUILD_TESTING=OFF
@@ -111,7 +141,7 @@ jobs:
 
       - name: Package
         run: |
-          NAME=projectm-${REF}-ios-arm64-angle
+          NAME=projectm-${REF}-${PLATFORM}-arm64-angle
           tar -czf "$NAME.tar.gz" -C install .
           shasum -a 256 "$NAME.tar.gz" | tee "$NAME.tar.gz.sha256"
           echo "ASSET=$NAME" >> "$GITHUB_ENV"
@@ -125,8 +155,8 @@ jobs:
         if: inputs.publish
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: sv-ios-${{ env.REF }}
-          NOTES: "libprojectM for iOS (arm64, GLES 3 via ANGLE, static), built from ${{ env.REF }}."
+          TAG: sv-${{ inputs.platform }}-${{ env.REF }}
+          NOTES: "libprojectM for ${{ inputs.platform }} (arm64, GLES 3 via ANGLE, static), built from ${{ env.REF }}."
         # Re-running for the same tag replaces the files of the existing
         # release (--clobber) instead of failing because the tag exists.
         # --target: a new tag goes on this fork's default branch, since the
@@ -141,7 +171,7 @@ jobs:
       - name: Check the published file
         if: inputs.publish
         env:
-          TAG: sv-ios-${{ env.REF }}
+          TAG: sv-${{ inputs.platform }}-${{ env.REF }}
         # Downloads the asset from the exact URL SuperViewer2 uses and checks
         # it against this build's hash, then prints both for fetch_deps.sh.
         run: |
