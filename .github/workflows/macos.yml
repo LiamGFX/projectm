@@ -24,7 +24,7 @@ on:
       publish:
         description: Publish a GitHub Release (sv-macos-<tag>)
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: write
@@ -114,6 +114,28 @@ jobs:
         if: inputs.publish
         env:
           GH_TOKEN: ${{ github.token }}
-        # --target: the release tag goes on this fork's default branch, since
-        # the checked-out upstream tag isn't a branch here (as ios.yml).
-        run: gh release create "sv-macos-$REF" "$ASSET.tar.gz" "$ASSET.tar.gz.sha256" --repo "$GITHUB_REPOSITORY" --target "${{ github.event.repository.default_branch }}" --title "sv-macos-$REF" --notes "libprojectM for macOS (arm64 + x86_64, desktop OpenGL, static, glBindFramebuffer redirected for SuperViewer2's offscreen renderer), built from $REF."
+          TAG: sv-macos-${{ env.REF }}
+          NOTES: "libprojectM for macOS (arm64 + x86_64, desktop OpenGL, static, glBindFramebuffer redirected for SuperViewer2's offscreen renderer), built from ${{ env.REF }}."
+        # Re-running for the same tag replaces the files of the existing
+        # release (--clobber) instead of failing because the tag exists.
+        # --target: a new tag goes on this fork's default branch, since the
+        # checked-out upstream tag isn't a branch here.
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$TAG" "$ASSET.tar.gz" "$ASSET.tar.gz.sha256" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" "$ASSET.tar.gz" "$ASSET.tar.gz.sha256" --repo "$GITHUB_REPOSITORY" --target "${{ github.event.repository.default_branch }}" --title "$TAG" --notes "$NOTES"
+          fi
+
+      - name: Check the published file
+        if: inputs.publish
+        env:
+          TAG: sv-macos-${{ env.REF }}
+        # Downloads the asset from the exact URL SuperViewer2 uses and checks
+        # it against this build's hash, then prints both for fetch_deps.sh.
+        run: |
+          URL="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$ASSET.tar.gz"
+          curl -fsSL -o check.tar.gz "$URL"
+          HASH=$(cut -d' ' -f1 "$ASSET.tar.gz.sha256")
+          echo "$HASH  check.tar.gz" | shasum -a 256 -c
+          printf 'URL: %s\nSHA-256: %s\n' "$URL" "$HASH" | tee -a "$GITHUB_STEP_SUMMARY"
