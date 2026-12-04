@@ -1,0 +1,111 @@
+# SuperViewer2: builds libprojectM 4.x for macOS (arm64 + x86_64, desktop
+# OpenGL 4.1 core, static) and attaches it to a GitHub Release, so the
+# SuperViewer2 macOS build can download it with a SHA-256 check (like
+# ios.yml next to this file).
+#
+# projectM 4.1 always draws its final picture into framebuffer 0. The
+# visualizer on macOS draws offscreen (a CGL context has no framebuffer 0 to
+# show), so every glBindFramebuffer call in projectM goes through
+# sv_glBindFramebuffer, which SuperViewer2's renderer
+# (native/sv_viz/renderer_macos.mm) provides: it binds the renderer's own
+# framebuffer where projectM asks for 0. Done with a forced include at build
+# time; projectM's sources are not changed.
+#
+# Run: Actions -> macOS -> Run workflow, pick the projectM tag and tick
+# "publish" to attach the result to a release named sv-macos-<tag>.
+name: macOS
+
+on:
+  workflow_dispatch:
+    inputs:
+      projectm_ref:
+        description: projectM tag or commit to build
+        default: v4.1.4
+      publish:
+        description: Publish a GitHub Release (sv-macos-<tag>)
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+    env:
+      REF: ${{ inputs.projectm_ref }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Upstream, not this fork (see ios.yml).
+          repository: projectM-visualizer/projectm
+          ref: ${{ env.REF }}
+          submodules: recursive  # projectm-eval lives in a submodule
+          fetch-depth: 0
+
+      - name: Framebuffer redirect
+        run: |
+          # Included first in every C++ file of projectM (CMAKE_CXX_FLAGS
+          # below). gl3.h is included here, before the macro, so its own
+          # declaration of glBindFramebuffer stays the real one; every call
+          # after this point goes to sv_glBindFramebuffer.
+          cat > "$RUNNER_TEMP/sv_fbo_redirect.h" <<'HDR'
+          #pragma once
+          #include <OpenGL/gl3.h>
+          #ifdef __cplusplus
+          extern "C" {
+          #endif
+          void sv_glBindFramebuffer(GLenum target, GLuint framebuffer);
+          #ifdef __cplusplus
+          }
+          #endif
+          #define glBindFramebuffer sv_glBindFramebuffer
+          HDR
+          cat "$RUNNER_TEMP/sv_fbo_redirect.h"
+
+      - name: Configure
+        run: |
+          # Desktop OpenGL (macOS 10.15+ gives a 4.1 core context). Static: one
+          # less framework to embed and sign. Makefiles, not Xcode (see ios.yml).
+          cmake -S . -B build -G "Unix Makefiles" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=10.15 \
+            -DCMAKE_INSTALL_PREFIX="$PWD/install" \
+            -DCMAKE_CXX_FLAGS="-DGL_SILENCE_DEPRECATION -include $RUNNER_TEMP/sv_fbo_redirect.h" \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DENABLE_GLES=OFF \
+            -DENABLE_PLAYLIST=ON \
+            -DBUILD_TESTING=OFF
+
+      - name: Build and install
+        run: cmake --build build --target install -j "$(sysctl -n hw.ncpu)"
+
+      - name: Check
+        run: |
+          LIB=install/lib/libprojectM-4.a
+          lipo -info "$LIB"
+          # The redirect took: projectM calls sv_glBindFramebuffer and never
+          # the real glBindFramebuffer.
+          nm -u "$LIB" | grep -q '_sv_glBindFramebuffer'
+          ! nm -u "$LIB" | grep -q '_glBindFramebuffer$'
+
+      - name: Package
+        run: |
+          NAME=projectm-${REF}-macos-universal-gl
+          tar -czf "$NAME.tar.gz" -C install .
+          shasum -a 256 "$NAME.tar.gz" | tee "$NAME.tar.gz.sha256"
+          echo "ASSET=$NAME" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ASSET }}
+          path: ${{ env.ASSET }}.tar.gz*
+
+      - name: Release
+        if: inputs.publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # --target: the release tag goes on this fork's default branch, since
+        # the checked-out upstream tag isn't a branch here (as ios.yml).
+        run: gh release create "sv-macos-$REF" "$ASSET.tar.gz" "$ASSET.tar.gz.sha256" --repo "$GITHUB_REPOSITORY" --target "${{ github.event.repository.default_branch }}" --title "sv-macos-$REF" --notes "libprojectM for macOS (arm64 + x86_64, desktop OpenGL, static, glBindFramebuffer redirected for SuperViewer2's offscreen renderer), built from $REF."
