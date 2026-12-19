@@ -93,26 +93,37 @@ jobs:
               INTERFACE_INCLUDE_DIRECTORIES "$ANGLE/include")
           endif()
           CMAKE
+          # For the Visual Studio step below (cmd): forward-slash Windows paths.
+          echo "GLES3_CMAKE=$(cygpath -m "$(cd .. && pwd)/angle-gles3.cmake")" >> "$GITHUB_ENV"
+          echo "INSTALL_DIR=$(cygpath -m "$PWD/install")" >> "$GITHUB_ENV"
 
-      - name: Configure
+      # The Visual Studio Arm64 environment (vcvarsarm64.bat, the same setup
+      # as the "ARM64 Native Tools Command Prompt"), found with vswhere, and
+      # Ninja: the runner's Visual Studio version changes over time, which a
+      # named CMake generator ("Visual Studio 17 2022") doesn't follow. The
+      # same setup as LiamGFX/libretro-cores-win-arm64's tools/vs-arm64.cmd.
+      - name: Configure, build and install
+        shell: cmd
         run: |
-          # Shared: projectM-4.dll stays a separate, replaceable LGPL library.
-          # No playlist library: SuperViewer2 picks presets itself.
-          cmake -S . -B build -G "Visual Studio 17 2022" -A ARM64 \
-            -DCMAKE_INSTALL_PREFIX="$(cygpath -m "$PWD/install")" \
-            -DBUILD_SHARED_LIBS=ON \
-            -DENABLE_GLES=ON \
-            -DENABLE_PLAYLIST=OFF \
-            -DENABLE_SDL_UI=OFF \
-            -DBUILD_TESTING=OFF \
-            -DOPENGL_GLES3_INCLUDE_DIR="$ANGLE/include" \
-            -DOPENGL_gles3_LIBRARY="$ANGLE/lib/libGLESv2.dll.lib" \
-            -DCMAKE_PROJECT_INCLUDE="$(cygpath -m "$(cd .. && pwd)/angle-gles3.cmake")"
-
-      - name: Build and install
-        run: |
-          cmake --build build --config Release --parallel
-          cmake --install build --config Release
+          set "PATH=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer;%PATH%"
+          set "VSROOT="
+          for /f "usebackq delims=" %%i in (`vswhere.exe -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 -property installationPath`) do set "VSROOT=%%i"
+          if not defined VSROOT (echo No Visual Studio with the Arm64 C++ tools found & exit /b 1)
+          call "%VSROOT%\VC\Auxiliary\Build\vcvarsarm64.bat" || exit /b 1
+          rem Shared: projectM-4.dll stays a separate, replaceable LGPL library.
+          rem No playlist library: SuperViewer2 picks presets itself.
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release ^
+            -DCMAKE_INSTALL_PREFIX="%INSTALL_DIR%" ^
+            -DBUILD_SHARED_LIBS=ON ^
+            -DENABLE_GLES=ON ^
+            -DENABLE_PLAYLIST=OFF ^
+            -DENABLE_SDL_UI=OFF ^
+            -DBUILD_TESTING=OFF ^
+            -DOPENGL_GLES3_INCLUDE_DIR="%ANGLE%/include" ^
+            -DOPENGL_gles3_LIBRARY="%ANGLE%/lib/libGLESv2.dll.lib" ^
+            -DCMAKE_PROJECT_INCLUDE="%GLES3_CMAKE%" || exit /b 1
+          cmake --build build || exit /b 1
+          cmake --install build || exit /b 1
 
       - name: Check
         run: |
