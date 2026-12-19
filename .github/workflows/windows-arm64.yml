@@ -1,0 +1,169 @@
+# SuperViewer2: builds libprojectM 4.x for Windows arm64 as projectM-4.dll
+# (LGPL-2.1, a separate DLL users can replace, as on x64), drawing with
+# OpenGL ES 3 through ANGLE on Direct3D 11, and attaches it to a GitHub
+# Release, so SuperViewer2's sv_viz build can download it with a SHA-256
+# check (native/sv_viz/CMakeLists.txt).
+#
+# Why: Windows on Arm has no native desktop OpenGL driver (only Microsoft's
+# OpenGL-on-Direct3D-12 Compatibility Pack), so SuperViewer2 runs games and
+# the visualizer there on OpenGL ES 3 through ANGLE, as arm64 does on every
+# other platform. x64 keeps vcpkg's desktop OpenGL projectM.
+#
+# ANGLE: the same LiamGFX/angle-ios build SuperViewer2 ships for arm64
+# (SV_ANGLE_URL in windows/CMakeLists.txt there); change both together.
+#
+# Run: Actions -> Windows arm64 -> Run workflow, pick the projectM tag and
+# tick "publish" to attach the result to a release named
+# sv-windows-arm64-<tag>. Manual runs only: the build checks out upstream
+# code, which doesn't contain this workflow file.
+name: Windows arm64
+
+on:
+  workflow_dispatch:
+    inputs:
+      projectm_ref:
+        description: projectM tag or commit to build
+        default: v4.1.4
+      publish:
+        description: Publish a GitHub Release (sv-windows-arm64-<tag>)
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-11-arm
+    defaults:
+      run:
+        shell: bash
+    env:
+      REF: ${{ inputs.projectm_ref }}
+      ANGLE_URL: https://github.com/LiamGFX/angle-ios/releases/download/angle-windows-a7c669049d-d3d/angle-windows-arm64-a7c669049d-d3d.tar.gz
+      ANGLE_SHA256: 1590c7f775a6ed520bb4ccc8d39ec2ceec297180e467b39a90e2d27696f4da60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Upstream, not this fork: forks made with "copy the default branch
+          # only" have no upstream tags.
+          repository: projectM-visualizer/projectm
+          ref: ${{ env.REF }}
+          submodules: recursive  # projectm-eval lives in a submodule
+          fetch-depth: 0
+
+      # Relative paths: Git Bash's tar reads the "D:" of an absolute Windows
+      # path as a remote host. ANGLE goes next to the source, not into it.
+      - name: ANGLE
+        run: |
+          curl -fL "$ANGLE_URL" -o ../angle.tar.gz
+          echo "$ANGLE_SHA256  ../angle.tar.gz" | sha256sum -c
+          mkdir -p ../angle && tar -xzf ../angle.tar.gz -C ../angle
+          echo "ANGLE=$(cygpath -m "$(cd ../angle && pwd)")" >> "$GITHUB_ENV"
+
+      - name: Allow GLES on Windows
+        run: |
+          # projectM 4.1 stops GLES builds on anything but Linux/Android with a
+          # FATAL_ERROR; with ANGLE, Windows has a real GLES 3 + Khronos
+          # headers, so turn just that message into a STATUS line (as ios.yml).
+          perl -0pi -e 's/FATAL_ERROR(\s+"OpenGL ES 3 support is currently only available for Linux)/STATUS$1/' CMakeLists.txt
+          grep -n -B1 'only available for Linux' CMakeLists.txt | grep -q STATUS
+          # projectM's GL header includes GLEW for every Windows build; make
+          # that branch skip GLES builds so Windows falls through to its
+          # <GLES3/gl3.h> branch (ANGLE's headers).
+          f=src/libprojectM/projectM-opengl.h
+          perl -pi -e 's/^#elif defined\(_WIN32\)\s*$/#elif defined(_WIN32) \&\& !defined(USE_GLES)\n/' "$f"
+          grep -n -A2 'defined(_WIN32) && !defined(USE_GLES)' "$f"
+          # SOIL2 (projectM's texture loader) includes desktop <GL/gl.h> and
+          # wglGetProcAddress on Windows even in a GLES 3 build; skip that
+          # block for GLES 3, which already has <GLES3/gl3.h> just above it.
+          f=vendor/SOIL2/SOIL2.c
+          perl -0pi -e 's/#else(\s*\n\s*#if defined\( __WIN32__ \) \|\| defined\( _WIN32 \) \|\| defined\( WIN32 \))/#elif !defined( SOIL_GLES3 )$1/' "$f"
+          grep -n -A2 '#elif !defined( SOIL_GLES3 )' "$f"
+          # projectM's FindOpenGL.cmake makes OpenGL::GLES3 without include
+          # folders on Windows, so we make that target ourselves: ANGLE's
+          # headers and its libGLESv2 import library. CMAKE_PROJECT_INCLUDE
+          # runs right after project(), and the "NOT TARGET" guard there then
+          # finds ours.
+          cat > ../angle-gles3.cmake <<CMAKE
+          if(NOT TARGET OpenGL::GLES3)
+            add_library(OpenGL::GLES3 UNKNOWN IMPORTED)
+            set_target_properties(OpenGL::GLES3 PROPERTIES
+              IMPORTED_LOCATION "$ANGLE/lib/libGLESv2.dll.lib"
+              INTERFACE_INCLUDE_DIRECTORIES "$ANGLE/include")
+          endif()
+          CMAKE
+
+      - name: Configure
+        run: |
+          # Shared: projectM-4.dll stays a separate, replaceable LGPL library.
+          # No playlist library: SuperViewer2 picks presets itself.
+          cmake -S . -B build -G "Visual Studio 17 2022" -A ARM64 \
+            -DCMAKE_INSTALL_PREFIX="$(cygpath -m "$PWD/install")" \
+            -DBUILD_SHARED_LIBS=ON \
+            -DENABLE_GLES=ON \
+            -DENABLE_PLAYLIST=OFF \
+            -DENABLE_SDL_UI=OFF \
+            -DBUILD_TESTING=OFF \
+            -DOPENGL_GLES3_INCLUDE_DIR="$ANGLE/include" \
+            -DOPENGL_gles3_LIBRARY="$ANGLE/lib/libGLESv2.dll.lib" \
+            -DCMAKE_PROJECT_INCLUDE="$(cygpath -m "$(cd .. && pwd)/angle-gles3.cmake")"
+
+      - name: Build and install
+        run: |
+          cmake --build build --config Release --parallel
+          cmake --install build --config Release
+
+      - name: Check
+        run: |
+          DLL=install/bin/projectM-4.dll
+          ls -l install/bin install/lib
+          # ARM64 machine type (0xAA64) in the PE header.
+          PE=$(od -An -tu4 -j 60 -N4 "$DLL" | tr -d ' ')
+          MACHINE=$(od -An -tx2 -j $((PE + 4)) -N2 "$DLL" | tr -d ' ')
+          echo "machine: $MACHINE"; [ "$MACHINE" = aa64 ]
+          # Draws through ANGLE's libGLESv2.dll, not desktop OpenGL or GLEW.
+          grep -aqi 'libGLESv2.dll' "$DLL"
+          ! grep -aqi -e 'opengl32.dll' -e 'glew32.dll' "$DLL"
+
+      - name: Package
+        run: |
+          NAME=projectm-${REF}-windows-arm64-angle
+          tar -czf "$NAME.tar.gz" -C install .
+          sha256sum "$NAME.tar.gz" | tee "$NAME.tar.gz.sha256"
+          echo "ASSET=$NAME" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ASSET }}
+          path: ${{ env.ASSET }}.tar.gz*
+
+      - name: Release
+        if: inputs.publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: sv-windows-arm64-${{ env.REF }}
+          NOTES: "libprojectM for Windows arm64 (projectM-4.dll, OpenGL ES 3 via ANGLE), built from ${{ env.REF }}."
+        # Re-running for the same tag replaces the files of the existing
+        # release (--clobber) instead of failing because the tag exists.
+        # --target: a new tag goes on this fork's default branch, since the
+        # checked-out upstream tag isn't a branch here.
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$TAG" "$ASSET.tar.gz" "$ASSET.tar.gz.sha256" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" "$ASSET.tar.gz" "$ASSET.tar.gz.sha256" --repo "$GITHUB_REPOSITORY" --target "${{ github.event.repository.default_branch }}" --title "$TAG" --notes "$NOTES"
+          fi
+
+      - name: Check the published file
+        if: inputs.publish
+        env:
+          TAG: sv-windows-arm64-${{ env.REF }}
+        # Downloads the asset from the exact URL SuperViewer2 uses and checks
+        # it against this build's hash, then prints both for sv_viz's CMake.
+        run: |
+          URL="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$ASSET.tar.gz"
+          curl -fsSL -o check.tar.gz "$URL"
+          HASH=$(cut -d' ' -f1 "$ASSET.tar.gz.sha256")
+          echo "$HASH  check.tar.gz" | sha256sum -c
+          printf 'URL: %s\nSHA-256: %s\n' "$URL" "$HASH" | tee -a "$GITHUB_STEP_SUMMARY"
