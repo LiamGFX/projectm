@@ -1,0 +1,140 @@
+# SuperViewer2: builds libprojectM 4.x for Linux x64 and arm64 (OpenGL ES 3,
+# static, position-independent, so it links into SuperViewer2's sv_viz
+# plugin .so) and attaches it to a GitHub Release, so SuperViewer2's build
+# can download it with a SHA-256 check (native/sv_viz/linux/CMakeLists.txt
+# there).
+#
+# Built in an AlmaLinux 9 container: the library then needs nothing newer
+# than its glibc and libstdc++, so it links on that and every newer
+# distribution SuperViewer2's .deb/.rpm packages target.
+#
+# Run: Actions -> Linux -> Run workflow, pick the projectM tag and tick
+# "publish" to attach both results to a release named sv-linux-<tag>.
+# Manual runs only: the build checks out upstream code, which doesn't
+# contain this workflow file.
+name: Linux
+
+on:
+  workflow_dispatch:
+    inputs:
+      projectm_ref:
+        description: projectM tag or commit to build
+        default: v4.1.4
+      publish:
+        description: Publish a GitHub Release (sv-linux-<tag>)
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    container: almalinux:9
+    env:
+      REF: ${{ inputs.projectm_ref }}
+      ASSET: projectm-${{ inputs.projectm_ref }}-linux-${{ matrix.arch }}-gles
+    steps:
+      # Before checkout: without git, actions/checkout downloads a tarball
+      # with no submodules (projectm-eval lives in one).
+      # libglvnd-devel: the OpenGL ES 3 headers and libGLESv2 that projectM's
+      # GLES build looks for.
+      - name: Build tools
+        run: dnf install -y gcc-c++ cmake make git libglvnd-devel
+
+      - uses: actions/checkout@v4
+        with:
+          # Upstream, not this fork: forks made with "copy the default branch
+          # only" have no upstream tags.
+          repository: projectM-visualizer/projectm
+          ref: ${{ env.REF }}
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Configure
+        run: |
+          # Static and position-independent: linked into sv_viz's plugin .so.
+          # No playlist library: SuperViewer2 picks presets itself.
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$PWD/install" \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DENABLE_GLES=ON \
+            -DENABLE_PLAYLIST=OFF \
+            -DENABLE_SDL_UI=OFF \
+            -DBUILD_TESTING=OFF
+
+      - name: Build and install
+        run: |
+          cmake --build build --parallel "$(nproc)"
+          cmake --install build
+
+      - name: Check
+        run: |
+          LIB=install/lib/libprojectM-4.a
+          [ -f "$LIB" ] || LIB=install/lib64/libprojectM-4.a
+          ls -l "$(dirname "$LIB")"
+          # The C API and the expression evaluator (folded into the same
+          # library) are there.
+          nm -g --defined-only "$LIB" 2>/dev/null | grep -q ' T projectm_create'
+          nm -g --defined-only "$LIB" 2>/dev/null | grep -q ' T projectm_eval_'
+          # SuperViewer2 expects lib/, not lib64/ (EL's default).
+          if [ "$(dirname "$LIB")" = install/lib64 ]; then mv install/lib64 install/lib; fi
+
+      - name: Package
+        run: |
+          tar -czf "$ASSET.tar.gz" -C install .
+          sha256sum "$ASSET.tar.gz" | tee "$ASSET.tar.gz.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ASSET }}
+          path: ${{ env.ASSET }}.tar.gz*
+
+  release:
+    needs: build
+    if: inputs.publish
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: sv-linux-${{ inputs.projectm_ref }}
+      REF: ${{ inputs.projectm_ref }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+
+      # Re-running for the same tag replaces the files of the existing
+      # release (--clobber) instead of failing because the tag exists.
+      # --target: a new tag goes on this fork's default branch, since the
+      # checked-out upstream tag isn't a branch here.
+      - name: Release
+        run: |
+          ls -l
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$TAG" projectm-*.tar.gz projectm-*.tar.gz.sha256 --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" projectm-*.tar.gz projectm-*.tar.gz.sha256 --repo "$GITHUB_REPOSITORY" --target "${{ github.event.repository.default_branch }}" --title "$TAG" --notes "libprojectM for Linux x64 and arm64 (OpenGL ES 3, static, position-independent, built on AlmaLinux 9), built from $REF."
+          fi
+
+      # Downloads each asset from the exact URL SuperViewer2 uses and checks
+      # it against this build's hash, then prints both for
+      # native/sv_viz/linux/CMakeLists.txt.
+      - name: Check the published files
+        run: |
+          for ARCH in x64 arm64; do
+            ASSET="projectm-$REF-linux-$ARCH-gles"
+            URL="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$ASSET.tar.gz"
+            curl -fsSL -o check.tar.gz "$URL"
+            HASH=$(cut -d' ' -f1 "$ASSET.tar.gz.sha256")
+            echo "$HASH  check.tar.gz" | sha256sum -c
+            printf '%s\nURL: %s\nSHA-256: %s\n\n' "$ARCH" "$URL" "$HASH" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
